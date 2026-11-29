@@ -238,6 +238,7 @@
   min-width: 0;
   flex-direction: column;
   gap: 10px;
+  padding-inline: 8px;
   color: var(--v2-text-text-base);
   font-family: inherit;
   font-size: 13px;
