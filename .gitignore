@@ -3,3 +3,5 @@ dist/*
 !dist/gui-experimental.cjs
 *.log
 .DS_Store
+.context/compound-engineering/
+.compound-engineering/*.local.yaml
