@@ -53,10 +53,3 @@ export function estimateBytes(value: unknown): number {
     return 0;
   }
 }
-
-export function delay(ms: number): Promise<void> {
-  return new Promise((resolveDelay) => {
-    const timer = setTimeout(resolveDelay, ms);
-    timer.unref?.();
-  });
-}

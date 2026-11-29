@@ -5,6 +5,7 @@ import type {
   ElicitationPropertySchema,
   ElicitationSchema,
 } from "@agentclientprotocol/sdk";
+import { deferred, timeout, untilAbort, type Deferred } from "../async.js";
 import { logWarn } from "../log.js";
 import type { ElicitationField, ElicitationRequestView } from "../rpc.js";
 import type { TurnContext } from "./permission.js";
@@ -19,11 +20,6 @@ const CLAIM_TIMEOUT_MS = 2_000;
 
 /** How long a claimed request waits for the user before it is cancelled. */
 const ANSWER_TIMEOUT_MS = 10 * 60_000;
-
-interface Deferred<T> {
-  readonly promise: Promise<T>;
-  resolve: (value: T) => void;
-}
 
 interface Pending {
   readonly view: ElicitationRequestView;
@@ -94,10 +90,8 @@ export class ElicitationBroker {
     this.pending.set(requestID, state);
     this.emitter?.request(view);
 
-    const abort = deferred<"abort">();
-    const onAbort = () => abort.resolve("abort");
-    turn.signal.addEventListener("abort", onAbort, { once: true });
-    if (turn.signal.aborted) onAbort();
+    const abort = untilAbort(turn.signal);
+    const turnAborted = abort.promise.then(() => "abort" as const);
 
     try {
       const claimTimeout = timeout(CLAIM_TIMEOUT_MS);
@@ -105,7 +99,7 @@ export class ElicitationBroker {
       try {
         claimed = await Promise.race([
           state.claim.promise.then((value): "claimed" | "skipped" => (value ? "claimed" : "skipped")),
-          abort.promise,
+          turnAborted,
           claimTimeout.promise,
         ]);
       } finally {
@@ -124,7 +118,7 @@ export class ElicitationBroker {
       const answerTimeout = timeout(ANSWER_TIMEOUT_MS);
       let answer: Answer | "abort" | "timeout";
       try {
-        answer = await Promise.race([state.answer.promise, abort.promise, answerTimeout.promise]);
+        answer = await Promise.race([state.answer.promise, turnAborted, answerTimeout.promise]);
       } finally {
         answerTimeout.cancel();
       }
@@ -140,7 +134,7 @@ export class ElicitationBroker {
         ? { action: "accept", content: answer.content ?? {} }
         : { action: answer.action };
     } finally {
-      turn.signal.removeEventListener("abort", onAbort);
+      abort.dispose();
       this.pending.delete(requestID);
     }
   }
@@ -349,26 +343,4 @@ function text(value: unknown): string | undefined {
 
 function number(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function deferred<T>(): { readonly promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
-function timeout(ms: number): { readonly promise: Promise<"timeout">; cancel(): void } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const promise = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), ms);
-  });
-
-  return {
-    promise,
-    cancel() {
-      if (timer !== undefined) clearTimeout(timer);
-    },
-  };
 }

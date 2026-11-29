@@ -1,5 +1,6 @@
 import type { Cleanup, ServerRef } from "@opencode/plugin/gui";
 import { createEffect } from "solid-js";
+import { delay } from "../async.js";
 import { AcpRpc, type ElicitationRequestView } from "../rpc.js";
 import type { GuiContext } from "./definition.js";
 import { retryUnavailable } from "./shared/location.js";
@@ -136,7 +137,7 @@ function attach(ctx: GuiContext, server: ServerRef): Cleanup {
 
       const deadline = Date.now() + FORM_TIMEOUT_MS;
       while (!state.stopped && Date.now() < deadline) {
-        await pause(POLL_MS);
+        await delay(POLL_MS);
         if (state.stopped) break;
 
         let detail;
@@ -230,8 +231,4 @@ function attach(ctx: GuiContext, server: ServerRef): Cleanup {
     }
     active.clear();
   };
-}
-
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

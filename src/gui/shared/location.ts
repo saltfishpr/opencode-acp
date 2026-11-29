@@ -1,5 +1,6 @@
 import type { ServerRef } from "@opencode/plugin/gui";
 import type { Rpc } from "@opencode/plugin/rpc";
+import { delay } from "../../async.js";
 import { AcpRpc } from "../../rpc.js";
 
 const PROBE_TIMEOUT_MS = 5_000;
@@ -39,8 +40,8 @@ export function rpcFailure(error: unknown): RpcFailure {
  * to probe until the plugin has registered its methods.
  */
 export async function waitForLocation(server: ServerRef, directory: string, signal?: AbortSignal): Promise<void> {
-  for (const delay of BACKOFF_MS) {
-    if (delay > 0) await pause(delay);
+  for (const backoff of BACKOFF_MS) {
+    if (backoff > 0) await delay(backoff);
     if (signal?.aborted) return;
 
     const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
@@ -71,14 +72,10 @@ export async function retryUnavailable<T>(call: () => Promise<T>, signal?: Abort
     try {
       return await call();
     } catch (error) {
-      const delay = BACKOFF_MS[attempt];
-      if (delay === undefined || !isLocationUnavailable(error)) throw error;
-      if (delay > 0) await pause(delay);
+      const backoff = BACKOFF_MS[attempt];
+      if (backoff === undefined || !isLocationUnavailable(error)) throw error;
+      if (backoff > 0) await delay(backoff);
       signal?.throwIfAborted();
     }
   }
-}
-
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

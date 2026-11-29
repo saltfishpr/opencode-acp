@@ -7,6 +7,7 @@ import type {
   ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
 import type { Plugin } from "@opencode/plugin";
+import { deferred, delay, untilAbort } from "../async.js";
 import { logInfo, logWarn } from "../log.js";
 
 type Decision = "allow" | "always" | "reject";
@@ -133,16 +134,13 @@ export class PermissionBroker {
         (error: unknown) => ({ allowed: false as const, error }),
       );
 
-    const aborted = deferred<void>();
-    const onAbort = () => aborted.resolve();
-    turn.signal.addEventListener("abort", onAbort, { once: true });
-    if (turn.signal.aborted) onAbort();
+    const abort = untilAbort(turn.signal);
 
     try {
       const first = await Promise.race([
         waiter.asked.then((requestID) => ({ kind: "asked" as const, requestID })),
         settled.then((result) => ({ kind: "settled" as const, result })),
-        aborted.promise.then(() => ({ kind: "aborted" as const })),
+        abort.promise.then(() => ({ kind: "aborted" as const })),
       ]);
 
       if (first.kind === "aborted") {
@@ -164,8 +162,8 @@ export class PermissionBroker {
       // assert settles, but it can reach this plugin a moment later.
       const reply = await Promise.race([
         waiter.replied,
-        aborted.promise.then(() => "cancelled" as const),
-        pause(REPLY_EVENT_TIMEOUT_MS).then(() => "timeout" as const),
+        abort.promise.then(() => "cancelled" as const),
+        delay(REPLY_EVENT_TIMEOUT_MS).then(() => "timeout" as const),
       ]);
 
       if (reply === "cancelled") {
@@ -175,7 +173,7 @@ export class PermissionBroker {
 
       // The reply may have timed out, but the user can still interrupt while
       // the card is open. Never wait for the assert without watching the turn.
-      const result = await Promise.race([settled, aborted.promise.then(() => "cancelled" as const)]);
+      const result = await Promise.race([settled, abort.promise.then(() => "cancelled" as const)]);
 
       if (result === "cancelled") {
         this.cancelWaiter(waiter);
@@ -186,7 +184,7 @@ export class PermissionBroker {
       if (reply === "always") return option(params, "always");
       return option(params, "allow");
     } finally {
-      turn.signal.removeEventListener("abort", onAbort);
+      abort.dispose();
       if (!waiter.cancelled || waiter.requestID !== undefined) this.waiters.delete(nonce);
     }
   }
@@ -281,8 +279,8 @@ export class PermissionBroker {
   }
 
   private async rejectByLookup(waiter: Waiter): Promise<void> {
-    for (const delay of [0, 250, 1_000]) {
-      if (delay > 0) await pause(delay);
+    for (const wait of [0, 250, 1_000]) {
+      if (wait > 0) await delay(wait);
       if (waiter.requestID !== undefined) return;
 
       try {
@@ -454,18 +452,6 @@ function pickString(raw: Record<string, unknown> | undefined, keys: readonly str
   }
 
   return undefined;
-}
-
-function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function messageOf(error: unknown): string {
