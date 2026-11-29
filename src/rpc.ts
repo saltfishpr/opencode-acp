@@ -151,6 +151,8 @@ const RebuildSessionInputSchema = z.strictObject({
   agentID: z.string(),
   acpSessionID: z.string(),
   cwd: z.string().optional(),
+  /** The OpenCode session being replaced, when the rebuild starts from an existing projection. */
+  sessionID: z.string().optional(),
 });
 export type RebuildSessionInput = z.infer<typeof RebuildSessionInputSchema>;
 

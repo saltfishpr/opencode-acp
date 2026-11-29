@@ -14,10 +14,10 @@ import type {
 } from "@ai-sdk/provider";
 import { Model, Plugin, Provider } from "@opencode/plugin";
 import type { AcpClient, AcpSession, ConfigOption } from "./acp/index.js";
-import { catalogModes, selectConfigOption, type AgentManager } from "./agents.js";
+import { applySessionMode, selectConfigOption, type AgentManager } from "./agents.js";
 import type { TurnContext } from "./interaction/permission.js";
 import { logInfo, logWarn } from "./log.js";
-import { readAcpMetadata, writeAcpMetadata, type SessionTitles } from "./sessions.js";
+import { readAcpMetadata, restoreSessionMode, writeAcpMetadata, type SessionTitles } from "./sessions.js";
 import { buildResourceBlocks, lastUserPrompt, PromptFiles, type ResourceBlocks } from "./projector/media.js";
 import { EMPTY_USAGE, explainAcpError } from "./projector/model.js";
 import { streamSessionTurn, toStream } from "./projector/stream.js";
@@ -442,13 +442,15 @@ async function* turn(
     controller.abort();
     unregister();
 
-    const updatedAt = session.getSnapshot().updatedAt ?? new Date().toISOString();
+    const snapshot = session.getSnapshot();
+    const updatedAt = snapshot.updatedAt ?? new Date().toISOString();
     try {
       await writeAcpMetadata(deps.ctx, sessionID, {
         agent: deps.agentID,
         session: session.sessionId,
         cwd,
         updatedAt,
+        ...(snapshot.mode === null ? {} : { mode: snapshot.mode }),
       });
     } catch (error) {
       logWarn("acp", `could not update the ACP session timestamp: ${message(error)}`);
@@ -476,6 +478,7 @@ async function resolveSession(
       attempted = true;
       try {
         const session = await client.resumeSession({ sessionId: stored.session, cwd });
+        await restoreSessionMode(session, stored.mode, stored.session);
         return { session };
       } catch (error) {
         failure = error;
@@ -486,6 +489,7 @@ async function resolveSession(
       attempted = true;
       try {
         const session = await client.loadSession({ sessionId: stored.session, cwd });
+        await restoreSessionMode(session, stored.mode, stored.session);
         return { session };
       } catch (error) {
         failure = error;
@@ -513,10 +517,12 @@ async function resolveSession(
 async function createSession(client: AcpClient, sessionID: string, cwd: string, deps: TurnDeps): Promise<AcpSession> {
   const session = await client.newSession({ cwd });
   await applyDefaultMode(session, deps.agents.get(deps.agentID)?.agent.defaultMode);
+  const mode = session.getSnapshot().mode;
   await writeAcpMetadata(deps.ctx, sessionID, {
     agent: deps.agentID,
     session: session.sessionId,
     cwd,
+    ...(mode === null ? {} : { mode }),
   });
   return session;
 }
@@ -525,17 +531,10 @@ async function createSession(client: AcpClient, sessionID: string, cwd: string, 
 async function applyDefaultMode(session: AcpSession, mode: string | undefined): Promise<void> {
   if (mode === undefined || mode.length === 0) return;
 
-  const snapshot = session.getSnapshot();
-  if (snapshot.mode === mode) return;
-
-  if (!catalogModes(snapshot).modes.some((item) => item.value === mode)) {
-    logWarn("acp", `default mode ${mode} is not offered by the new session; keeping the agent default`);
-    return;
-  }
-
   try {
-    await session.setMode(mode);
-    logInfo("acp", `mode switched to ${mode}`);
+    if ((await applySessionMode(session, mode)) === "unavailable") {
+      logWarn("acp", `default mode ${mode} is not offered by the new session; keeping the agent default`);
+    }
   } catch (error) {
     logWarn("acp", `could not apply the default mode ${mode}: ${message(error)}`);
   }

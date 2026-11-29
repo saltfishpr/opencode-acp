@@ -82,9 +82,15 @@ export function createSessionHydrator(ctx: GuiContext): SessionHydrator {
 
       let rebuilt: RebuildSessionResult;
       try {
-        rebuilt = await server.client
-          .rpc(AcpRpc)
-          .rebuildSession({ agentID, acpSessionID, cwd }, { location: { directory: cwd }, signal });
+        rebuilt = await server.client.rpc(AcpRpc).rebuildSession(
+          {
+            agentID,
+            acpSessionID,
+            cwd,
+            ...(input.replaceSession === undefined ? {} : { sessionID: input.replaceSession.id }),
+          },
+          { location: { directory: cwd }, signal },
+        );
       } catch (error) {
         return { ok: false, code: signal.aborted ? "aborted" : rpcFailure(error) };
       }

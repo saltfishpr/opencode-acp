@@ -35,6 +35,8 @@ export interface RebuildHistoryInput {
   readonly cwd: string;
   readonly title?: string;
   readonly updatedAt?: string;
+  /** Mode the session was restored to; recorded so a later load can restore it again. */
+  readonly mode?: string;
   readonly model: HistoryModel;
   readonly updates: readonly SessionUpdate[];
 }
@@ -668,6 +670,7 @@ export async function buildRebuiltSession(input: RebuildHistoryInput): Promise<R
         session: input.acpSessionID,
         cwd: input.cwd,
         ...(finalUpdatedAt === undefined ? {} : { updatedAt: finalUpdatedAt }),
+        ...(input.mode === undefined ? {} : { mode: input.mode }),
       },
     },
   };

@@ -3,8 +3,8 @@ import type { Plugin } from "@opencode/plugin";
 import { statSync } from "node:fs";
 import type { AcpClient, AcpSession, ConfigOption } from "./acp/index.js";
 import { AcpSessionBusyError } from "./acp/index.js";
-import { catalogCommands, selectConfigOption, type AgentEntry, type AgentManager, type Catalog } from "./agents.js";
-import type { AgentConfig, Config } from "./config.js";
+import { applySessionMode, catalogCommands, selectConfigOption, type AgentManager, type Catalog } from "./agents.js";
+import type { Config } from "./config.js";
 import { logInfo, logWarn } from "./log.js";
 import { buildRebuiltSession, type HistoryModel } from "./projector/history.js";
 import type {
@@ -16,11 +16,11 @@ import type {
   RebuildSessionResult,
   RunCommandInput,
   RunCommandResult,
+  SessionAgentsView,
   SessionCommandView,
   SessionMetaInput,
   SessionMetaView,
   SessionOptionView,
-  SessionAgentsView,
   SessionStateInput,
   SessionStateView,
   SetSessionOptionInput,
@@ -29,9 +29,11 @@ import type {
 /** Where an OpenCode session points into an ACP agent, stored in its metadata. */
 export interface AcpSessionMetadata {
   readonly agent: string;
-  readonly session: string;
+  readonly session: string; // Session ID in ACP
   readonly cwd: string;
   readonly updatedAt?: string;
+  /** Mode the session was last seen in; agents may reset it when a session is reloaded. */
+  readonly mode?: string;
 }
 
 /** Latest ACP title per OpenCode session, bounded so abandoned sessions do not leak. */
@@ -82,15 +84,28 @@ export function readAcpMetadata(metadata: unknown, fallbackCwd?: string): AcpSes
   if (cwd === undefined) return undefined;
 
   const updatedAt = text(acp["updatedAt"]);
-  return { agent, session, cwd, ...(updatedAt === undefined ? {} : { updatedAt }) };
+  const mode = text(acp["mode"]);
+  return {
+    agent,
+    session,
+    cwd,
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(mode === undefined ? {} : { mode }),
+  };
 }
 
 /**
- * Writes `metadata.acp` without dropping other keys. OpenCode's `session.update`
- * replaces `metadata` wholesale, so the current value has to be merged first.
+ * Writes `metadata.acp`, keeping the fields the caller omits. OpenCode's
+ * `session.update` replaces `metadata` wholesale, so the current value has to be
+ * merged first.
  */
 export async function writeAcpMetadata(ctx: Plugin.Context, sessionID: string, acp: AcpSessionMetadata): Promise<void> {
   const info = await ctx.session.get({ sessionID });
+  const previous = readAcpMetadata(info.metadata);
+  // Only the same binding may keep the fields the caller omits.
+  const kept = previous?.agent === acp.agent && previous.session === acp.session ? previous : undefined;
+  const updatedAt = acp.updatedAt ?? kept?.updatedAt;
+  const mode = acp.mode ?? kept?.mode;
   await ctx.session.update({
     sessionID,
     metadata: {
@@ -99,7 +114,8 @@ export async function writeAcpMetadata(ctx: Plugin.Context, sessionID: string, a
         agent: acp.agent,
         session: acp.session,
         cwd: acp.cwd,
-        ...(acp.updatedAt === undefined ? {} : { updatedAt: acp.updatedAt }),
+        ...(updatedAt === undefined ? {} : { updatedAt }),
+        ...(mode === undefined ? {} : { mode }),
       },
     },
   });
@@ -243,11 +259,7 @@ export class SessionService {
     };
   }
 
-  async rebuildSession(
-    _ctx: Plugin.Context,
-    config: Config,
-    input: RebuildSessionInput,
-  ): Promise<RebuildSessionResult> {
+  async rebuildSession(ctx: Plugin.Context, config: Config, input: RebuildSessionInput): Promise<RebuildSessionResult> {
     const failed = (status: RebuildSessionResult["status"], reason: string): RebuildSessionResult => ({
       status,
       sessionID: "",
@@ -299,9 +311,15 @@ export class SessionService {
     const release = await lock;
 
     try {
+      // Prefer the live mode: it reflects any switch the agent made since the
+      // last turn was recorded. The stored mode is the fallback once the agent
+      // process has restarted.
+      const stored = await storedMode(ctx, input);
+      const mode = client.getSession(input.acpSessionID)?.getSnapshot().mode ?? stored;
+
       let updates: SessionUpdate[];
       try {
-        updates = await replaySession(client, input.acpSessionID, cwd);
+        updates = await replaySession(client, input.acpSessionID, cwd, mode);
       } catch (error) {
         if (error instanceof AcpSessionBusyError) {
           logWarn("acp", `ACP session ${input.acpSessionID} is still active; rebuild skipped`);
@@ -314,7 +332,8 @@ export class SessionService {
       const session = client.getSession(input.acpSessionID);
       if (session === undefined) return failed("loadFailed", "load");
 
-      const model = historyModel(agent.id, entry.catalog, session.getSnapshot().configOptions);
+      const snapshot = session.getSnapshot();
+      const model = historyModel(agent.id, entry.catalog, snapshot.configOptions);
       if (model === undefined) return failed("unavailable", "noModels");
 
       const opencodeSessionID = newSessionID();
@@ -329,6 +348,7 @@ export class SessionService {
           updatedAt: remote?.updatedAt ?? "",
           model,
           updates,
+          ...(snapshot.mode === null ? {} : { mode: snapshot.mode }),
         });
       } catch (error) {
         logWarn("acp", `could not build the rebuilt session for ${input.acpSessionID}: ${message(error)}`);
@@ -405,7 +425,7 @@ export class SessionService {
     if (input.ensureLoaded === true) {
       try {
         client = await this.agents.ensureClient(agent.id);
-        session = await loadOrResume(client, acp.session, acp.cwd);
+        session = await loadOrResume(client, acp.session, acp.cwd, acp.mode);
       } catch (error) {
         logWarn("acp", `could not load ${acp.session} for session state: ${message(error)}`);
         return { status: "unavailable", ...base, options: [], commands: cached };
@@ -442,20 +462,21 @@ export class SessionService {
       if (input.configID === "__mode") {
         if (typeof input.value !== "string") return { status: "invalid" };
         await session.setMode(input.value);
-        return { status: "ok" };
+      } else {
+        const option = session.getSnapshot().configOptions.find((item) => item.id === input.configID);
+        if (option === undefined) return { status: "notFound" };
+        if (option.type === "boolean" && typeof input.value !== "boolean") return { status: "invalid" };
+        if (option.type === "select" && typeof input.value !== "string") return { status: "invalid" };
+
+        await session.setConfigOption(input.configID, input.value);
       }
-
-      const option = session.getSnapshot().configOptions.find((item) => item.id === input.configID);
-      if (option === undefined) return { status: "notFound" };
-      if (option.type === "boolean" && typeof input.value !== "boolean") return { status: "invalid" };
-      if (option.type === "select" && typeof input.value !== "string") return { status: "invalid" };
-
-      await session.setConfigOption(input.configID, input.value);
-      return { status: "ok" };
     } catch (error) {
       logWarn("acp", `could not set ${input.configID} on ${state.acpSessionID}: ${message(error)}`);
       return { status: "saveFailed" };
     }
+
+    await persistSessionMode(ctx, input.sessionID, session, state);
+    return { status: "ok" };
   }
 
   async runCommand(ctx: Plugin.Context, config: Config, input: RunCommandInput): Promise<RunCommandResult> {
@@ -516,7 +537,12 @@ async function collectSessions(client: AcpClient, cwd: string | undefined): Prom
  * Replays a session by subscribing before `session/load`, then collecting the
  * updates that reach the newly registered session, in protocol order.
  */
-async function replaySession(client: AcpClient, sessionID: string, cwd: string): Promise<SessionUpdate[]> {
+async function replaySession(
+  client: AcpClient,
+  sessionID: string,
+  cwd: string,
+  mode: string | undefined,
+): Promise<SessionUpdate[]> {
   const existing = client.getSession(sessionID);
   if (existing !== undefined && client.agentCapabilities?.sessionCapabilities?.close != null) {
     await client.closeSession(sessionID).catch((error: unknown) => {
@@ -539,25 +565,91 @@ async function replaySession(client: AcpClient, sessionID: string, cwd: string):
 
   try {
     await client.loadSession({ sessionId: sessionID, cwd });
-    return updates;
   } finally {
     unsubscribeSession?.();
     unsubscribeClient();
   }
+
+  // Closing the live session drops the mode the user was working in. Restore it
+  // after the replay, and after unsubscribing so the synthetic update is not
+  // collected as history.
+  await restoreSessionMode(client.getSession(sessionID), mode, sessionID);
+  return updates;
 }
 
-async function loadOrResume(client: AcpClient, sessionID: string, cwd: string): Promise<AcpSession> {
+/** Mode an earlier turn recorded for this ACP session, when the projection still matches. */
+async function storedMode(ctx: Plugin.Context, input: RebuildSessionInput): Promise<string | undefined> {
+  if (input.sessionID === undefined) return undefined;
+
+  try {
+    const info = await ctx.session.get({ sessionID: input.sessionID });
+    const acp = readAcpMetadata(info.metadata, input.cwd);
+    if (acp === undefined || acp.agent !== input.agentID || acp.session !== input.acpSessionID) return undefined;
+    return acp.mode;
+  } catch (error) {
+    logWarn("acp", `could not read the recorded mode of ${input.sessionID}: ${message(error)}`);
+    return undefined;
+  }
+}
+
+async function loadOrResume(client: AcpClient, sessionID: string, cwd: string, mode?: string): Promise<AcpSession> {
   const existing = client.getSession(sessionID);
   if (existing?.getSnapshot().lifecycle === "active") return existing;
 
-  const capabilities = client.agentCapabilities?.sessionCapabilities;
-  if (capabilities?.resume != null) {
-    return client.resumeSession({ sessionId: sessionID, cwd });
+  const capabilities = client.agentCapabilities;
+  let session: AcpSession;
+  if (capabilities?.sessionCapabilities?.resume != null) {
+    session = await client.resumeSession({ sessionId: sessionID, cwd });
+  } else if (capabilities?.loadSession === true) {
+    session = await client.loadSession({ sessionId: sessionID, cwd });
+  } else {
+    throw new Error(`session ${sessionID} cannot be restored`);
   }
-  if (client.agentCapabilities?.loadSession === true) {
-    return client.loadSession({ sessionId: sessionID, cwd });
+
+  await restoreSessionMode(session, mode, sessionID);
+  return session;
+}
+
+/**
+ * Re-applies the mode a session was last seen in. A mode the agent no longer
+ * offers is skipped so the turn, reload or rebuild still runs.
+ */
+export async function restoreSessionMode(
+  session: AcpSession | undefined,
+  mode: string | undefined,
+  where: string,
+): Promise<void> {
+  if (session === undefined || mode === undefined || mode.length === 0) return;
+
+  try {
+    if ((await applySessionMode(session, mode)) === "unavailable") {
+      logWarn("acp", `mode ${mode} is no longer offered by ${where}; keeping the agent default`);
+    }
+  } catch (error) {
+    logWarn("acp", `could not restore mode ${mode} on ${where}: ${message(error)}`);
   }
-  throw new Error(`session ${sessionID} cannot be restored`);
+}
+
+/** Records the session's current mode so a later load or rebuild can restore it. */
+async function persistSessionMode(
+  ctx: Plugin.Context,
+  opencodeSessionID: string,
+  session: AcpSession,
+  acp: Pick<SessionStateView, "agentID" | "acpSessionID" | "cwd">,
+): Promise<void> {
+  if (acp.agentID === undefined || acp.acpSessionID === undefined || acp.cwd === undefined) return;
+
+  const mode = session.getSnapshot().mode;
+  try {
+    await writeAcpMetadata(ctx, opencodeSessionID, {
+      agent: acp.agentID,
+      session: acp.acpSessionID,
+      cwd: acp.cwd,
+      ...(mode === null ? {} : { mode }),
+    });
+  } catch (error) {
+    logWarn("acp", `could not record the mode of ${acp.acpSessionID}: ${message(error)}`);
+  }
 }
 
 function optionViews(

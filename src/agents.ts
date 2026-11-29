@@ -17,6 +17,7 @@ import {
   AcpProcessExitedError,
   AcpSpawnError,
   AcpTimeoutError,
+  type AcpSession,
   type ConfigOption,
   type HostContext,
   type SessionOptionsSnapshot,
@@ -544,6 +545,23 @@ async function probeCatalog(session: import("./acp/index.js").AcpSession): Promi
     ...modeInfo,
     commands: catalogCommands(session.getSnapshot().availableCommands),
   };
+}
+
+/**
+ * Applies `mode` when the session offers it. Returns `unavailable` when the
+ * agent no longer offers that mode, so the caller keeps the agent's own choice.
+ */
+export async function applySessionMode(
+  session: AcpSession,
+  mode: string,
+): Promise<"applied" | "unchanged" | "unavailable"> {
+  const snapshot = session.getSnapshot();
+  if (snapshot.mode === mode) return "unchanged";
+  if (!catalogModes(snapshot).modes.some((item) => item.value === mode)) return "unavailable";
+
+  await session.setMode(mode);
+  logInfo("acp", `mode switched to ${mode}`);
+  return "applied";
 }
 
 /**
