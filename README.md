@@ -4,29 +4,15 @@
 
 内置 **Antigravity**（`agy`）预设，也支持添加任意自定义 ACP agent。
 
-## 主要功能
-
-- **模型与思考深度**：自动发现 agent 支持的模型及可选的 thinking level，对话中可随时切换且保留上下文。
-- **原生对话体验**：流式输出正文与思考过程，将命令执行、文件读写与 diff、通知、计划清单、上下文压缩摘要等渲染为 OpenCode 卡片。
-- **子任务状态**：agent 使用子会话时，输入框上方的 ACP 胶囊会显示子任务数量，并在菜单中列出每个子任务的标题、描述和运行状态。
-- **权限审批与交互表单**：需要确认敏感操作时弹出原生权限卡片；agent 需要补充输入时弹出表单。
-- **附件与媒体**：支持发送图片、音频和文件附件（取决于所选 agent 与模型的能力）；agent 生成的图片和音频会保存到服务器本地并在回复中给出路径。
-- **斜杠命令**：当前会话使用 ACP 模型时，agent 报告的命令会以 `/acp:<name>` 出现在 `/` 菜单中。
-- **会话选项管理**：通过输入框上方的原生 ACP 胶囊菜单查看并切换当前对话的模式及其他会话选项，并可从 agent 重新加载最新历史；也可在设置页为每个 agent 设置新建会话的默认模式。
-- **重命名同步**：在 OpenCode 中重命名对话时，如果该对话已绑定 ACP 会话且 agent 支持设置标题，agent 侧的会话名会同步更新。
-- **打开 / 继续 ACP 会话**：从全局命令面板打开 agent 中已有的任意会话，插件以 agent 为唯一事实来源自动重建本地历史后继续对话；也可直接删除不需要的远端会话。
-- **多服务器管理**：在设置页按服务器分别配置 agent、查看运行状态和模型数量，并独立调整日志级别。
-
 ## 环境要求
 
 - **OpenCode Desktop**（基于 2.4.x 版本验证）。插件设置页和打开 ACP 会话仅在 Desktop 中可用，Web 端与 TUI 不支持。
-- **本地与远端服务器**：Desktop 仅从内置的本地服务器加载插件界面；连接的其他服务器只需安装本插件即可提供模型和运行 agent。
 - **已安装目标 Agent CLI**：使用 Antigravity 时，需在目标服务器上安装 Antigravity CLI，确保 `agy` 在 `PATH` 中，并在终端完成登录。
 - **网络代理（如需要）**：如果目标服务器访问模型服务需要代理，准备好代理地址，稍后在 agent 的环境变量中配置。
 
 ## 安装
 
-本插件通过 Git 仓库分发。在需要加载插件的机器上执行：
+本插件通过 Git 仓库分发。先在 OpenCode Desktop 所在机器上执行：
 
 ```bash
 opencode plugin add github:saltfishpr/opencode-acp
@@ -40,7 +26,12 @@ opencode plugin add github:saltfishpr/opencode-acp#master
 
 不带分支时固定在安装时的版本，之后运行 `opencode plugin update` 更新。OpenCode 会自动安装插件的运行依赖。
 
-`opencode plugin add` 会把插件写入全局配置 `~/.config/opencode/opencode.json(c)`。Desktop 只从全局配置加载插件界面，因此即使只在本机使用，也不要只把它加到项目配置里。连接了远端服务器时，需要在每台要运行 agent 的服务器上分别安装。
+`opencode plugin add` 会把插件写入全局配置 `~/.config/opencode/opencode.json(c)`。Desktop 只从内置的本地服务器加载插件界面，因此即使只在本机使用，也不要只把它加到项目配置里。
+
+如果还要在远端服务器上运行 agent，也需要在每台目标服务器上执行安装命令。远端服务器安装插件后即可提供模型并运行 agent；插件界面仍由 Desktop 的本地服务器加载。
+
+> [!IMPORTANT]
+> 请只在自己或受信任管理员控制的服务器上启用此插件。配置的 agent 可执行文件会以 OpenCode 服务器的系统账号运行。
 
 ## 配置 Agent
 
@@ -50,12 +41,11 @@ opencode plugin add github:saltfishpr/opencode-acp#master
    - **自定义**：填写显示名称、Provider ID（保存后不可修改）、可执行文件名或路径，以及所需的启动参数。
    - 如果需要代理或其他环境变量，在表单底部的「环境变量」中添加（例如 `HTTPS_PROXY`、`HTTP_PROXY`）。
 3. 点击 **保存并启用**。等待模型发现完成后，模型选择器中就会出现该 agent 提供的模型。
-4. 点击列表右侧的 **⋯** 菜单，可以编辑、启用、停用、重试或移除 agent。停用会保留配置；移除会删除配置，但已有对话记录会保留。
-5. 如果 agent 报告了可选的模式，它的配置卡片中会多出一行 **模式**，用于选择新建 ACP 会话时的默认模式。该设置只影响之后新建的会话，已有会话仍可在胶囊菜单中随时切换。
-6. 页面底部的 **日志级别** 对所选服务器立即生效（默认 `info`），排查问题时可切换为 `debug`。
+4. 在模型选择器中选择该 agent 的模型，输入消息并发送。OpenCode 会显示 agent 的流式回复、思考过程和工具执行结果。
 
-> [!IMPORTANT]
-> 请只在自己或受信任管理员控制的服务器上启用此插件。配置的 agent 可执行文件会以 OpenCode 服务器的系统账号运行。
+之后可以在 **Settings › ACP** 中管理 agent：点击列表右侧的 **⋯** 菜单，编辑、启用、停用、重试或移除 agent。停用会保留配置；移除会删除配置，但已有对话记录会保留。连接多台服务器时，设置页按所选服务器显示 agent 的配置、运行状态和模型数量。
+
+如果 agent 提供可选模式，可以在配置卡片的 **模式** 一栏设置新建会话的默认模式。该设置不影响已有会话；已有会话可以在输入框上方的 ACP 菜单中切换模式。
 
 ## 使用说明
 
@@ -75,6 +65,8 @@ opencode plugin add github:saltfishpr/opencode-acp#master
 ### 工具执行、审批与中断
 
 - 命令执行、文件修改等操作由 agent 在其自身环境中完成，OpenCode 负责展示工具卡片与 diff。
+- OpenCode 还会显示 agent 提供的通知、计划清单和上下文压缩摘要；agent 需要补充输入时会弹出表单。
+- OpenCode 自带的 revert / snapshot 对远端 agent 的文件修改无效，需要回退改动时请使用 `git`。
 - 需要确认的操作会弹出权限卡片：
   - **允许一次**：仅放行当前这次操作。
   - **始终允许**：放行当前操作，并记住该项目的同类规则，后续相同请求不再弹窗。
@@ -85,16 +77,17 @@ opencode plugin add github:saltfishpr/opencode-acp#master
 
 - 当前会话使用 ACP 模型时，输入 `/` 会列出该 agent 报告的命令，格式为 `/acp:<name>`（例如 `/acp:web`）。
 - 直接执行 `/acp:<name> [参数]` 即可把原始 `/<name> [参数]` 发给 agent。带参数的命令会保留 `/` 后的全部文本。
-- 命令由 agent 在会话中报告；新会话在 agent 报告命令后出现。斜杠命令和 ACP 胶囊菜单按会话已提交的模型判断，在输入框切换模型后，下一条消息发送后才会更新。
+- 命令由 agent 在会话中报告；新会话在 agent 报告命令后出现。在输入框切换模型后，发送下一条消息时，斜杠命令和 ACP 菜单才会按新模型更新。
 - 与 OpenCode 内置命令重名时同样使用 `/acp:<name>`，例如 `/acp:compact`。
 - 旧版的 `/acp <命令>` 转发写法已移除；请统一使用 `/acp:<命令>`。
 
 ### 当前会话选项
 
-对话使用 ACP 模型时，输入框上方会显示原生 ACP 胶囊菜单。展开后可：
+对话使用 ACP 模型时，输入框上方会显示 ACP 菜单。展开后可：
 
 - 切换该会话的模式（Mode）及其他由 agent 提供的会话选项。
 - 在历史不一致时点击 **从 agent 重新加载**，按 agent 的最新记录重建当前会话。
+- 查看 agent 子任务的数量、标题、描述和运行状态。
 
 菜单跟随当前对话，切换对话后内容随之更新；新会话绑定到 agent 后，胶囊标签会立即显示当前模式。
 
@@ -104,16 +97,16 @@ opencode plugin add github:saltfishpr/opencode-acp#master
 
 1. 打开全局命令面板，运行 **打开 / 继续 ACP 会话**。
 2. 默认只显示当前项目目录下的会话，可切换到 **全部目录**，或通过搜索框按标题、agent、目录筛选。
-3. 点击任意会话即可按 agent 保存的最新历史重建本地投影，并在新标签页中打开；后续消息沿用原有的远端上下文。
-4. 回到曾经打开过的会话时，如果 agent 报告了更新的历史，插件会自动重建一次，避免展示过期内容；agent 始终是会话历史的唯一事实来源。
+3. 点击任意会话。插件会根据 agent 保存的最新历史重新生成 OpenCode 对话记录，并在新标签页中打开；后续消息沿用原有的远端上下文。
+4. 回到曾经打开过的会话时，如果 agent 报告了更新的历史，插件会重新生成 OpenCode 对话记录。会话历史以 agent 保存的记录为准。
 5. 如需清理不需要的历史，点击列表行尾的删除按钮可从 agent 侧删除该会话（需要对应 agent 支持删除功能；已绑定到现有 OpenCode 对话的会话需先在 OpenCode 中删除对应对话）。
 
 ## 使用须知
 
-- **仅支持 Desktop**：设置页、表单交互与打开 ACP 会话依赖 OpenCode Desktop，TUI 和 Web 端不完整支持。
-- **撤销文件改动**：OpenCode 自带的 revert / snapshot 对远端 agent 的文件修改无效，需要回退改动时请使用 `git`。
+- **Desktop 功能**：设置页、表单交互与打开 ACP 会话依赖 OpenCode Desktop；TUI 和 Web 端不完整支持。
 - **配置隔离**：OpenCode 本身配置的 agent、skill、MCP 和自定义指令不会作用于远端 ACP agent，它们沿用各自 CLI 的原有配置。
 - **会话恢复**：OpenCode 重启后，下一轮对话会自动尝试恢复远端上下文；如果远端会话已过期或不支持恢复，会开启新会话并在回复中说明。
+- **重命名同步**：在 OpenCode 中重命名已绑定 ACP 会话的对话时，如果 agent 支持设置标题，agent 侧的会话名也会更新。
 - **能力差异**：图片/音频输入、计划卡片、历史重建和删除会话等功能取决于所接入的 ACP agent 本身是否支持。
 
 ## 常见问题
@@ -134,44 +127,4 @@ opencode plugin add github:saltfishpr/opencode-acp#master
 
 ## 开发
 
-本插件通过 Git 仓库分发。日常使用只需按「安装」章节操作，以下内容仅供修改插件代码时参考。
-
-本地仓库不能和已安装的同一插件同时启用。两份代码的插件 `id` 都是 `opencode-acp`，宿主只会保留先加载的一份，另一份报 `Duplicate plugin ID`。开发时要把全局配置里的包条目换成本地目录，不要两份都保留。
-
-1. 把仓库放在任意目录，不要放在 `~/.config/opencode/plugins/` 下，否则会被自动发现并再加载一份。
-2. 安装开发依赖：
-
-   ```bash
-   pnpm install
-   ```
-
-3. 修改全局 `~/.config/opencode/opencode.json(c)`，把插件条目指向本地仓库的绝对路径：
-
-   ```jsonc
-   {
-     "plugins": ["/absolute/path/to/opencode-acp"],
-   }
-   ```
-
-   如果之前用 `opencode plugin add` 安装过，删除 `plugins` 里的包条目，避免两份同时加载。
-
-4. 启动 GUI 监听构建：
-
-   ```bash
-   pnpm dev
-   ```
-
-   - **GUI 改动**：每次重建后自动重新加载所有 Desktop 窗口和主进程里的插件界面，server 入口不会因此重启。
-   - **server / RPC 改动**：保存后由 OpenCode 的配置监听重载；没有生效时执行 `opencode service restart`。
-   - 修改 `src/rpc.ts` 同时影响 server 和 GUI，等两边都完成重载后再测试。
-
-5. 开发完成后，先删掉全局配置里的本地目录条目，再改回包条目并按需更新：
-
-   ```bash
-   opencode plugin add github:saltfishpr/opencode-acp
-   opencode plugin update
-   ```
-
-发布前请用安装后的包本身验证，不要只测本地目录副本。`src/index.ts` 由 OpenCode 直接加载，不需要预打包；`dist/gui-experimental.cjs` 必须随仓库提交，因为从 Git 安装不会执行 `vite build`。
-
-`package.json` 不提供 `build` 脚本。OpenCode 2.4.1 安装 Git 依赖时，会把带有 `build` 等生命周期脚本的包当成需要准备，并通过自身二进制执行 npm，导致 `opencode plugin add` 失败。监听构建用 `pnpm dev`，单次构建用 `pnpm exec vite build`，发布前由 `prepublishOnly` 自动构建。
+修改插件代码和发布前验证的方法见 [开发文档](DEVELOPMENT.md)。
