@@ -183,6 +183,7 @@ export type DeleteSessionInput = z.infer<typeof DeleteSessionInputSchema>;
 
 const SessionStateInputSchema = z.strictObject({
   sessionID: z.string(),
+  /** false 时只读本地快照，不加载或恢复会话。 */
   ensureLoaded: z.boolean().optional(),
 });
 export type SessionStateInput = z.infer<typeof SessionStateInputSchema>;
@@ -216,6 +217,17 @@ const SessionCommandViewSchema = z.strictObject({
 });
 export type SessionCommandView = z.infer<typeof SessionCommandViewSchema>;
 
+const SessionSubagentStateSchema = z.enum(["running", "idle", "requires_action", "unknown"]);
+export type SessionSubagentState = z.infer<typeof SessionSubagentStateSchema>;
+
+const SessionSubagentViewSchema = z.strictObject({
+  sessionID: z.string(),
+  title: z.string().nullable(),
+  description: z.string().nullable(),
+  state: SessionSubagentStateSchema,
+});
+export type SessionSubagentView = z.infer<typeof SessionSubagentViewSchema>;
+
 const SessionStateViewSchema = z.strictObject({
   status: SessionStateStatusSchema,
   agentID: z.string().optional(),
@@ -224,6 +236,7 @@ const SessionStateViewSchema = z.strictObject({
   cwd: z.string().optional(),
   options: z.array(SessionOptionViewSchema),
   commands: z.array(SessionCommandViewSchema),
+  subagents: z.array(SessionSubagentViewSchema),
 });
 export type SessionStateView = z.infer<typeof SessionStateViewSchema>;
 

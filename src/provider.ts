@@ -16,8 +16,8 @@ import { Model, Plugin, Provider } from "@opencode/plugin";
 import type { AcpClient, AcpSession, ConfigOption } from "./acp/index.js";
 import { applySessionMode, selectConfigOption, type AgentManager } from "./agents.js";
 import type { TurnContext } from "./interaction/permission.js";
-import { logInfo, logWarn } from "./log.js";
-import { readAcpMetadata, restoreSessionMode, writeAcpMetadata, type SessionTitles } from "./sessions.js";
+import { logDebug, logInfo, logWarn } from "./log.js";
+import { readAcpMetadata, restoreSessionMode, syncAcpTitle, writeAcpMetadata, type SessionTitles } from "./sessions.js";
 import { buildResourceBlocks, lastUserPrompt, PromptFiles, type ResourceBlocks } from "./projector/media.js";
 import { EMPTY_USAGE, explainAcpError } from "./projector/model.js";
 import { streamSessionTurn, toStream } from "./projector/stream.js";
@@ -517,6 +517,19 @@ async function resolveSession(
 async function createSession(client: AcpClient, sessionID: string, cwd: string, deps: TurnDeps): Promise<AcpSession> {
   const session = await client.newSession({ cwd });
   await applyDefaultMode(session, deps.agents.get(deps.agentID)?.agent.defaultMode);
+
+  // 首条消息前可能已经改名，此时还没有 ACP 会话；创建后补推一次。
+  try {
+    const info = await deps.ctx.session.get({ sessionID });
+    const title = info.title?.trim();
+    const firstPromptFallback = deps.firstPrompt(sessionID);
+    if (title !== undefined && title.length > 0 && title !== firstPromptFallback) {
+      await syncAcpTitle(client, session.sessionId, sessionID, title, deps.titles);
+    }
+  } catch (error) {
+    logDebug("acp", `could not carry the title to ${session.sessionId}: ${message(error)}`);
+  }
+
   const mode = session.getSnapshot().mode;
   await writeAcpMetadata(deps.ctx, sessionID, {
     agent: deps.agentID,

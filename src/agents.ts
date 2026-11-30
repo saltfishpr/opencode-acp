@@ -8,7 +8,7 @@ import type {
 import type { Plugin } from "@opencode/plugin";
 import { accessSync, constants, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { delimiter, resolve } from "node:path";
+import { delimiter, isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   AcpAuthRequiredError,
@@ -468,10 +468,18 @@ export class AgentManager {
     params: RequestPermissionRequest,
     hostCtx: HostContext,
   ): Promise<RequestPermissionOutcome> {
-    const registration = this.turns.get(turnKey(agentID, params.sessionId));
+    const client = this.entries.get(agentID)?.client;
+    const registration = this.ancestorTurnFor(agentID, params.sessionId, client);
     if (registration === undefined) return Promise.resolve({ outcome: "cancelled" });
 
-    const turn = withSignal(registration.turn, hostCtx.signal);
+    const parentTurn = withSignal(registration.turn, hostCtx.signal);
+    // 只在子工作区位于父目录内时相对化；越界路径保留为绝对路径。
+    const requestingSession = client?.getSession(params.sessionId);
+    const childCwd = requestingSession?.kind === "subagent" ? requestingSession.getSnapshot().cwd : undefined;
+    const turn =
+      childCwd !== undefined && withinDirectory(parentTurn.cwd, childCwd)
+        ? { ...parentTurn, cwd: childCwd }
+        : parentTurn;
     return registration.requestPermission(params, turn);
   }
 
@@ -483,11 +491,29 @@ export class AgentManager {
     const sessionID = hostCtx.sessionId;
     if (sessionID === undefined) return Promise.resolve({ action: "decline" });
 
-    const registration = this.turns.get(turnKey(agentID, sessionID));
+    const client = this.entries.get(agentID)?.client;
+    const registration = this.ancestorTurnFor(agentID, sessionID, client);
     if (registration === undefined) return Promise.resolve({ action: "decline" });
 
     const turn = withSignal(registration.turn, hostCtx.signal);
     return registration.requestElicitation(params, turn);
+  }
+
+  private ancestorTurnFor(
+    agentID: string,
+    acpSessionID: string,
+    client: AcpClient | undefined,
+  ): ActiveTurnRegistration | undefined {
+    const visited = new Set<string>();
+    let ancestor: string | null = acpSessionID;
+
+    while (ancestor !== null && !visited.has(ancestor)) {
+      visited.add(ancestor);
+      const registration = this.turns.get(turnKey(agentID, ancestor));
+      if (registration !== undefined) return registration;
+      ancestor = client?.getSession(ancestor)?.parentSessionId ?? null;
+    }
+    return undefined;
   }
 
   private reportCapabilities(entry: AgentEntry): void {
@@ -628,6 +654,11 @@ function withSignal(turn: TurnContext, signal: AbortSignal): TurnContext {
 
 function turnKey(agentID: string, acpSessionID: string): string {
   return `${agentID}\0${acpSessionID}`;
+}
+
+function withinDirectory(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 }
 
 function failureOf(error: unknown): string {

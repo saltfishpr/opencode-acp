@@ -55,7 +55,7 @@ export function createSessionCommands(ctx: GuiContext): void {
       );
       return { key: value.key, view };
     } catch {
-      return { key: value.key, view: { status: "unavailable", options: [], commands: [] } };
+      return { key: value.key, view: { status: "unavailable", options: [], commands: [], subagents: [] } };
     }
   });
 

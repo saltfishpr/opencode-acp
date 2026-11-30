@@ -268,7 +268,8 @@
   gap: 10px;
 }
 
-.acp-pill-field {
+.acp-pill-field,
+.acp-pill-subagent {
   display: flex;
   min-width: 0;
   align-items: flex-start;
@@ -291,11 +292,32 @@
   overflow-wrap: anywhere;
 }
 
-.acp-pill-description {
+.acp-pill-description,
+.acp-pill-section-title {
   color: var(--v2-text-text-muted);
   font-size: 12px;
   line-height: 16px;
+}
+
+.acp-pill-description {
   overflow-wrap: anywhere;
+}
+
+.acp-pill-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.acp-pill-state {
+  flex-shrink: 0;
+  color: var(--v2-text-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.acp-pill-state-requires_action {
+  color: var(--v2-state-fg-danger);
 }
 
 .acp-pill-message {

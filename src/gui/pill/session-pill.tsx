@@ -5,13 +5,15 @@ import {
   type MountedSession,
 } from "@opencode/plugin/gui";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
-import { AcpRpc, type SessionOptionView, type SessionStateView } from "../../rpc.js";
+import { AcpRpc, type SessionOptionView, type SessionStateView, type SessionSubagentView } from "../../rpc.js";
 import type { GuiContext } from "../definition.js";
 import type { SessionHydrator } from "../hydrator.js";
 import { retryUnavailable, waitForLocation } from "../shared/location.js";
 import { acpMetadataOf, isAcpSession } from "../shared/session.js";
 
 const STATE_TIMEOUT_MS = 60_000;
+
+const SUBAGENT_REFRESH_MS = 2_000;
 
 const SESSION_ERRORS = new Set([
   "notFound",
@@ -32,20 +34,19 @@ type ModeLabels = (key: string, label: string | undefined) => void;
 
 export function createSessionPill(ctx: GuiContext, hydrator: SessionHydrator): ComposerPill {
   const [modes, setModes] = createSignal<Record<string, string>>({});
+  const [subagents, setSubagents] = createSignal<Record<string, readonly SessionSubagentView[]>>({});
   const lifetime = new AbortController();
-  onCleanup(() => lifetime.abort());
+  onCleanup(() => {
+    lifetime.abort();
+    setSubagents({});
+  });
+
+  const updateSubagents = (key: string, value: readonly SessionSubagentView[] | undefined) => {
+    setSubagents((current) => updateRecord(current, key, value, sameSubagents));
+  };
 
   const updateMode: ModeLabels = (key, label) => {
-    setModes((current) => {
-      if (label === undefined) {
-        if (current[key] === undefined) return current;
-        const next = { ...current };
-        delete next[key];
-        return next;
-      }
-      if (current[key] === label) return current;
-      return { ...current, [key]: label };
-    });
+    setModes((current) => updateRecord(current, key, label, (a, b) => a === b));
   };
 
   // A mode the agent switched on its own shows on the pill as soon as the
@@ -69,7 +70,7 @@ export function createSessionPill(ctx: GuiContext, hydrator: SessionHydrator): C
       () => {
         const session = ctx.sessions.current();
         if (session === undefined || !isAcpSession(session)) return "";
-        return `${session.key}:${session.server.data.session.status(session.id)}`;
+        return `${session.key}:${sessionStatus(session)}`;
       },
       (value, previous) => {
         if (!value.endsWith(":idle") || previous === undefined || !previous.endsWith(":running")) return;
@@ -83,15 +84,88 @@ export function createSessionPill(ctx: GuiContext, hydrator: SessionHydrator): C
     ),
   );
 
+  createEffect(
+    on(
+      () => {
+        const session = ctx.sessions.current();
+        if (session === undefined || !isAcpSession(session)) return undefined;
+        return `${sessionIdentity(session)}:${sessionStatus(session)}`;
+      },
+      (identity) => {
+        if (identity === undefined) return;
+        const session = ctx.sessions.current();
+        if (session === undefined || !isAcpSession(session)) return;
+        const target = session;
+
+        let stopped = false;
+        let active = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        function schedule() {
+          if (stopped) return;
+          // 子任务可能比主轮次活得更久，空闲时仍有活跃子任务就继续刷新。
+          if (sessionStatus(target) !== "running" && active === 0) return;
+          timer = setTimeout(() => void tick(), SUBAGENT_REFRESH_MS);
+        }
+
+        async function tick() {
+          try {
+            const view = await retryUnavailable(
+              () => readSessionState(target, false, AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)])),
+              lifetime.signal,
+            );
+            if (stopped) return;
+            if (view.status !== "ok" && view.status !== "cached") {
+              active = 0;
+              updateSubagents(target.key, []);
+            } else {
+              active = view.subagents.filter(
+                (item) => item.state === "running" || item.state === "requires_action",
+              ).length;
+              updateSubagents(target.key, view.subagents);
+            }
+          } catch {
+            // 读取失败时保留上一次的列表；正在运行时下一轮重试。
+            if (!stopped) active = 0;
+          } finally {
+            schedule();
+          }
+        }
+
+        void tick();
+        onCleanup(() => {
+          stopped = true;
+          if (timer !== undefined) clearTimeout(timer);
+        });
+      },
+    ),
+  );
+
   return {
     id: "session",
     show(input): ComposerPillView | undefined {
       if (!isAcpSession(input.session)) return undefined;
       if (hydrator.hydrating(input.session.key)) return { label: ctx.t("pill.reloading"), icon: "sliders" };
-      return { label: modes()[input.session.key] ?? ctx.t("pill.title"), icon: "sliders" };
+
+      const base = modes()[input.session.key] ?? ctx.t("pill.title");
+      const list = subagents()[input.session.key];
+      const active = list?.filter((item) => item.state === "running" || item.state === "requires_action").length ?? 0;
+      const label =
+        list === undefined || active === 0
+          ? base
+          : `${base} · ${ctx.t("pill.subagentActive", { active, total: list.length })}`;
+      return { label, icon: "sliders" };
     },
     menu(input: ComposerPillMenuProps) {
-      return <SessionPillMenu ctx={ctx} hydrator={hydrator} input={input} onMode={updateMode} />;
+      return (
+        <SessionPillMenu
+          ctx={ctx}
+          hydrator={hydrator}
+          input={input}
+          onMode={updateMode}
+          subagents={() => subagents()[input.session.key]}
+        />
+      );
     },
   };
 }
@@ -118,17 +192,67 @@ function modeName(state: SessionStateView | undefined): string | undefined {
   return option.values?.find((value) => value.value === option.current)?.name;
 }
 
+function updateRecord<T>(
+  current: Record<string, T>,
+  key: string,
+  value: T | undefined,
+  same: (a: T, b: T) => boolean,
+): Record<string, T> {
+  if (value === undefined) {
+    if (current[key] === undefined) return current;
+    const next = { ...current };
+    delete next[key];
+    return next;
+  }
+
+  const previous = current[key];
+  if (previous !== undefined && same(previous, value)) return current;
+  return { ...current, [key]: value };
+}
+
+function sameSubagents(a: readonly SessionSubagentView[], b: readonly SessionSubagentView[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((item, index) => {
+      const other = b[index];
+      return (
+        other !== undefined &&
+        item.sessionID === other.sessionID &&
+        item.title === other.title &&
+        item.description === other.description &&
+        item.state === other.state
+      );
+    })
+  );
+}
+
+function sessionIdentity(session: MountedSession): string {
+  // 会话移动会保留 key 但更换 directory，RPC 仍按 directory 路由。
+  return `${session.key}\n${session.directory}`;
+}
+
+function sessionStatus(session: MountedSession): string {
+  try {
+    return session.server.data.session.status(session.id);
+  } catch {
+    return "unknown";
+  }
+}
+
+function readSessionState(
+  session: MountedSession,
+  ensureLoaded: boolean,
+  signal: AbortSignal,
+): Promise<SessionStateView> {
+  return session.server.client
+    .rpc(AcpRpc)
+    .sessionState({ sessionID: session.id, ensureLoaded }, { location: { directory: session.directory }, signal });
+}
+
 async function refreshModeLabel(session: MountedSession, lifetime: AbortSignal): Promise<string | undefined> {
   try {
     const state = await retryUnavailable(
-      () =>
-        session.server.client.rpc(AcpRpc).sessionState(
-          { sessionID: session.id, ensureLoaded: false },
-          {
-            location: { directory: session.directory },
-            signal: AbortSignal.any([lifetime, AbortSignal.timeout(10_000)]),
-          },
-        ),
+      () => readSessionState(session, false, AbortSignal.any([lifetime, AbortSignal.timeout(10_000)])),
       lifetime,
     );
     if (state.status !== "ok" && state.status !== "cached") return undefined;
@@ -143,6 +267,7 @@ function SessionPillMenu(props: {
   hydrator: SessionHydrator;
   input: ComposerPillMenuProps;
   onMode: ModeLabels;
+  subagents: () => readonly SessionSubagentView[] | undefined;
 }) {
   const ctx = props.ctx;
   const [state, setState] = createSignal<SessionStateView>();
@@ -154,9 +279,7 @@ function SessionPillMenu(props: {
   let generation = 0;
   onCleanup(() => lifetime.abort());
 
-  // A move keeps the session key but changes the directory, and the RPC
-  // routes by directory, so the target covers both.
-  const identity = createMemo(() => `${props.input.session.key}\n${props.input.session.directory}`);
+  const identity = createMemo(() => sessionIdentity(props.input.session));
 
   createEffect(() => {
     identity();
@@ -170,12 +293,10 @@ function SessionPillMenu(props: {
     try {
       const view = await retryUnavailable(
         () =>
-          session.server.client.rpc(AcpRpc).sessionState(
-            { sessionID: session.id, ensureLoaded },
-            {
-              location: { directory: session.directory },
-              signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(STATE_TIMEOUT_MS)]),
-            },
+          readSessionState(
+            session,
+            ensureLoaded,
+            AbortSignal.any([lifetime.signal, AbortSignal.timeout(STATE_TIMEOUT_MS)]),
           ),
         lifetime.signal,
       );
@@ -190,14 +311,9 @@ function SessionPillMenu(props: {
   }
 
   const options = () => (state()?.options ?? []).filter(isSessionOption);
+  const subagents = () => props.subagents() ?? state()?.subagents ?? [];
   const agentName = () => state()?.agentName ?? state()?.agentID ?? ctx.t("pill.title");
-  const running = () => {
-    try {
-      return props.input.session.server.data.session.status(props.input.session.id) === "running";
-    } catch {
-      return false;
-    }
-  };
+  const running = () => sessionStatus(props.input.session) === "running";
   const reloadDisabled = () =>
     running() ||
     props.hydrator.hydrating(props.input.session.key) ||
@@ -325,6 +441,28 @@ function SessionPillMenu(props: {
                 </For>
               </Show>
             </div>
+            <Show when={subagents().length > 0}>
+              <section class="acp-pill-section">
+                <span class="acp-pill-section-title">{ctx.t("pill.subagentSection")}</span>
+                <For each={subagents()}>
+                  {(subagent) => (
+                    <div class="acp-pill-subagent">
+                      <div class="acp-pill-copy">
+                        <span class="acp-pill-label">
+                          {subagent.title ?? subagent.description ?? subagent.sessionID}
+                        </span>
+                        <Show when={subagent.title !== null && subagent.description !== null}>
+                          <span class="acp-pill-description">{subagent.description}</span>
+                        </Show>
+                      </div>
+                      <span class={`acp-pill-state acp-pill-state-${subagent.state}`}>
+                        {ctx.t(`pill.subagent.${subagent.state}`)}
+                      </span>
+                    </div>
+                  )}
+                </For>
+              </section>
+            </Show>
           </Show>
         )}
       </Show>

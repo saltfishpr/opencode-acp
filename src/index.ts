@@ -51,6 +51,7 @@ export default Plugin.define({
     const permissions = new PermissionBroker(ctx);
     const elicitations = new ElicitationBroker();
     const sessions = new SessionService(state.agents, state.titles);
+    const titleSync = new AbortController();
 
     const { registrations, occupied } = await registerProviders(ctx, {
       agents: state.agents,
@@ -227,7 +228,10 @@ export default Plugin.define({
       },
     });
 
+    void sessions.watchTitles(ctx, titleSync.signal);
+
     return async () => {
+      titleSync.abort();
       // Let GUI windows cancel their forms before the RPC channel goes away.
       await elicitations.close();
       await rpc.dispose();

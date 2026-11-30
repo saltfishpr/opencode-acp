@@ -1,11 +1,11 @@
 import type { SessionInfo, SessionUpdate } from "@agentclientprotocol/sdk";
 import type { Plugin } from "@opencode/plugin";
 import { statSync } from "node:fs";
-import type { AcpClient, AcpSession, ConfigOption } from "./acp/index.js";
+import type { AcpClient, AcpSession, ConfigOption, SubagentSnapshot } from "./acp/index.js";
 import { AcpSessionBusyError } from "./acp/index.js";
 import { applySessionMode, catalogCommands, selectConfigOption, type AgentManager, type Catalog } from "./agents.js";
 import type { Config } from "./config.js";
-import { logInfo, logWarn } from "./log.js";
+import { logDebug, logInfo, logWarn } from "./log.js";
 import { buildRebuiltSession, type HistoryModel } from "./projector/history.js";
 import type {
   AgentSessionsView,
@@ -23,6 +23,8 @@ import type {
   SessionOptionView,
   SessionStateInput,
   SessionStateView,
+  SessionSubagentState,
+  SessionSubagentView,
   SetSessionOptionInput,
 } from "./rpc.js";
 
@@ -65,6 +67,21 @@ export class SessionTitles {
   clear(): void {
     this.titles.clear();
   }
+}
+
+/** 把 OpenCode 标题推给绑定的 ACP 会话，并记录为最后同步的标题。 */
+export async function syncAcpTitle(
+  client: AcpClient,
+  acpSessionID: string,
+  opencodeSessionID: string,
+  title: string,
+  titles: SessionTitles,
+): Promise<void> {
+  const experimental = client.experimental;
+  if (experimental === null) return;
+
+  await experimental.setSessionTitle(acpSessionID, title);
+  titles.remember(opencodeSessionID, title);
 }
 
 /**
@@ -167,6 +184,41 @@ export class SessionService {
         return { id: agent.id, name: agent.name, status: "ready", reason: "", canDelete };
       }),
     };
+  }
+
+  async watchTitles(ctx: Plugin.Context, signal: AbortSignal): Promise<void> {
+    try {
+      const events = ctx.event.subscribe({ types: ["session.renamed"], signal });
+      for await (const event of events) {
+        if (event.type !== "session.renamed") continue;
+        const { sessionID } = event.data;
+        const title = event.data.title.trim();
+        if (title.length === 0) continue;
+        // agent 自己上报的标题已经记录，不能再推回 agent。
+        if (this.titles.get(sessionID) === title) continue;
+
+        let info: Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
+        try {
+          info = await ctx.session.get({ sessionID });
+        } catch {
+          continue;
+        }
+
+        const acp = readAcpMetadata(info.metadata, info.location.directory);
+        if (acp === undefined) continue;
+
+        const client = this.agents.get(acp.agent)?.client;
+        if (client === undefined) continue;
+
+        try {
+          await syncAcpTitle(client, acp.session, sessionID, title, this.titles);
+        } catch (error) {
+          logDebug("acp", `could not sync the title of ${acp.session}: ${message(error)}`);
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) logWarn("acp", `title sync stopped: ${message(error)}`);
+    }
   }
 
   async listSessions(config: Config, input: ListSessionsInput): Promise<AgentSessionsView> {
@@ -374,10 +426,15 @@ export class SessionService {
   }
 
   async sessionState(ctx: Plugin.Context, config: Config, input: SessionStateInput): Promise<SessionStateView> {
-    const empty = (status: SessionStateView["status"]): SessionStateView => ({
+    const empty = (
+      status: SessionStateView["status"],
+      extra: Partial<Omit<SessionStateView, "status" | "options" | "subagents">> = {},
+    ): SessionStateView => ({
       status,
       options: [],
       commands: [],
+      subagents: [],
+      ...extra,
     });
 
     let info: Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
@@ -394,26 +451,21 @@ export class SessionService {
     const agent = config.agents.find((item) => item.id === agentID);
     if (agent === undefined) return empty("notAcp");
     if (acp === undefined) {
-      return {
-        status: "unbound",
+      return empty("unbound", {
         agentID,
         agentName: agent.name,
-        options: [],
         commands: [...(this.agents.get(agent.id)?.catalog?.commands ?? [])],
-      };
+      });
     }
 
     const entry = this.agents.get(agent.id);
     if (entry === undefined) {
-      return {
-        status: "unavailable",
+      return empty("unavailable", {
         agentID,
         agentName: agent.name,
         acpSessionID: acp.session,
         cwd: acp.cwd,
-        options: [],
-        commands: [],
-      };
+      });
     }
 
     const cached: SessionCommandView[] = [...(entry.catalog?.commands ?? [])];
@@ -428,15 +480,15 @@ export class SessionService {
         session = await loadOrResume(client, acp.session, acp.cwd, acp.mode);
       } catch (error) {
         logWarn("acp", `could not load ${acp.session} for session state: ${message(error)}`);
-        return { status: "unavailable", ...base, options: [], commands: cached };
+        return empty("unavailable", { ...base, commands: cached });
       }
     }
 
     if (client === undefined || session === undefined) {
-      return { status: "cached", ...base, options: [], commands: cached };
+      return empty("cached", { ...base, commands: cached });
     }
     if (input.ensureLoaded !== true && session.getSnapshot().lifecycle !== "active") {
-      return { status: "cached", ...base, options: [], commands: cached };
+      return empty("cached", { ...base, commands: cached });
     }
 
     const snapshot = session.getSnapshot();
@@ -445,6 +497,7 @@ export class SessionService {
       ...base,
       options: optionViews(snapshot.hasConfigOptions, snapshot.configOptions, snapshot.modes),
       commands: catalogCommands(snapshot.availableCommands),
+      subagents: subagentViews(snapshot.subagents),
     };
   }
 
@@ -649,6 +702,26 @@ async function persistSessionMode(
     });
   } catch (error) {
     logWarn("acp", `could not record the mode of ${acp.acpSessionID}: ${message(error)}`);
+  }
+}
+
+function subagentViews(subagents: readonly SubagentSnapshot[]): SessionSubagentView[] {
+  return subagents.map((subagent) => ({
+    sessionID: subagent.sessionId,
+    title: subagent.title,
+    description: subagent.description,
+    state: subagentState(subagent.state?.state),
+  }));
+}
+
+function subagentState(state: string | undefined): SessionSubagentState {
+  switch (state) {
+    case "running":
+    case "idle":
+    case "requires_action":
+      return state;
+    default:
+      return "unknown";
   }
 }
 
